@@ -4,14 +4,15 @@ import time
 import json
 import paho.mqtt.client as mqtt
 from typing import TYPE_CHECKING
+from config import env_port
 
 if TYPE_CHECKING:
     from petkit_device import PetkitDevice
 
-BROKER_HOST = os.getenv("MQTT_HOST", None)
-BROKER_PORT = os.getenv("MQTT_PORT", 1883)
-BROKER_USER = os.getenv("MQTT_USER", None)
-BROKER_PASS = os.getenv("MQTT_PASS", None)
+BROKER_HOST = os.getenv("MQTT_HOST") or None
+BROKER_PORT = env_port("MQTT_PORT", 1883) if BROKER_HOST else 1883
+BROKER_USER = os.getenv("MQTT_USER") or None
+BROKER_PASS = os.getenv("MQTT_PASS")
 CLIENT_ID = "petkit"
 
 TOPIC_AVAILABLE = "petkit/available"
@@ -113,7 +114,8 @@ class HomeAssistant:
     def __start_mqtt(self):
         logging.debug("Creating new MQTT instance")
         self.__mqttc = mqtt.Client(client_id=CLIENT_ID, clean_session=False, protocol=mqtt.MQTTv311, transport="tcp")
-        self.__mqttc.username_pw_set(BROKER_USER, BROKER_PASS)
+        if BROKER_USER is not None:
+            self.__mqttc.username_pw_set(BROKER_USER, BROKER_PASS)
         self.__mqttc.will_set(TOPIC_AVAILABLE, payload=MESSAGE_OFFLINE, qos=0, retain=True)
         self.__mqttc.on_connect = self.__on_connect
         self.__mqttc.on_disconnect = self.__on_disconnect
