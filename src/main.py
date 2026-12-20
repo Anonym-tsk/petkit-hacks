@@ -6,19 +6,20 @@ import urllib.parse
 from flask import Flask, request, Response
 import urllib3
 
+from config import env_int, env_port
 from petkit_device import PetkitDeviceManager
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-PETKIT_HOST = os.getenv('PETKIT_HOST', 'api.eu-pet.com')
-SERVER_IP = os.getenv('SERVER_IP', '127.0.0.1')
-SERVER_PORT = os.getenv('SERVER_PORT', '80')
-TARGET_SN = os.getenv('TARGET_SN', None)
+PETKIT_HOST = os.getenv('PETKIT_HOST') or 'api.eu-pet.com'
+SERVER_IP = os.getenv('SERVER_IP') or '127.0.0.1'
+SERVER_PORT = env_port('SERVER_PORT', 80)
+TARGET_SN = os.getenv('TARGET_SN') or None
 LOG_LEVEL = getattr(logging, os.getenv('LOG_LEVEL', 'INFO').upper(), logging.INFO)
 
-CONF_AUTOWORK = os.getenv('CONF_AUTOWORK', 1)
-CONF_UNIT = os.getenv('CONF_UNIT', 0)
-CONF_SAND_TYPE = os.getenv('CONF_SAND_TYPE', 1)
+CONF_AUTOWORK = env_int('CONF_AUTOWORK', 1)
+CONF_UNIT = env_int('CONF_UNIT', 0)
+CONF_SAND_TYPE = env_int('CONF_SAND_TYPE', 1)
 
 API_IP_URL = f"http://{SERVER_IP}:{SERVER_PORT}/6/"
 TARGET_URL = f"http://{PETKIT_HOST}"
