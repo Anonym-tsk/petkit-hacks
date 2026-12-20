@@ -1,4 +1,5 @@
 import os
+import re
 import logging
 import json
 import threading
@@ -10,6 +11,8 @@ if TYPE_CHECKING:
     from petkit_device import DeviceSnapshot, PetkitDevice
 
 DeviceData = Union["PetkitDevice", "DeviceSnapshot"]
+
+_VALID_DEVICE_ID = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
 
 BROKER_HOST = os.getenv("MQTT_HOST") or None
 BROKER_PORT = env_port("MQTT_PORT", 1883) if BROKER_HOST else 1883
@@ -64,49 +67,55 @@ def mqtt_device_data(device: DeviceData, sensor_id: str):
 class HomeAssistant:
     def __init__(self):
         self.__lock = threading.Lock()
+        self.__publish_lock = threading.Lock()
         self.__mqttc = None
         self.__connected = False
+        self.__stopping = False
         self.__published_discovery: dict[str, tuple] = {}
         self.__last_devices: dict[str, DeviceData] = {}
 
-    def __publish(self, client, topic: str, payload: str, retain: bool = True):
-        info = client.publish(topic, payload=payload, retain=retain)
+    def __publish(self, client, topic: str, payload: str, retain: bool = True) -> bool:
+        try:
+            info = client.publish(topic, payload=payload, retain=retain)
+        except ValueError as exc:
+            logging.warning("Invalid MQTT topic %r: %s", topic, exc)
+            return False
         if info.rc != mqtt.MQTT_ERR_SUCCESS:
             logging.warning("Failed to publish MQTT message to %s (rc=%s)", topic, info.rc)
-        return info
+            return False
+        return True
 
     def __publish_sensors_config(self, client, device: DeviceData, force: bool = False):
         sig = (device.type, device.firmware)
-        with self.__lock:
-            if not force and self.__published_discovery.get(device.device_id) == sig:
-                return
-            self.__published_discovery[device.device_id] = sig
+        if not force and self.__published_discovery.get(device.device_id) == sig:
+            return
 
         logging.debug("Publish info to MQTT")
 
-        self.__publish(client, f"homeassistant/sensor/{device.device_id}/poop_count/config", json.dumps({
-            "name": "Poop count",
-            "icon": "mdi:emoticon-poop",
-            "state_class": "total"
-        } | mqtt_device_data(device, 'poop_count')), retain=True)
-
-        self.__publish(client, f"homeassistant/sensor/{device.device_id}/event_type/config", json.dumps({
-            "name": "Status",
-            "icon": "mdi:check-circle-outline"
-        } | mqtt_device_data(device, 'event_type')), retain=True)
-
-        self.__publish(client, f"homeassistant/sensor/{device.device_id}/clean_type/config", json.dumps({
-            "name": "Last cleaning",
-            "icon": "mdi:broom"
-        } | mqtt_device_data(device, 'clean_type')), retain=True)
-
-        self.__publish(client, f"homeassistant/sensor/{device.device_id}/pet_weight/config", json.dumps({
-            "name": "Pet weight",
-            "icon": "mdi:cat",
-            "state_class": "measurement",
-            "device_class": "weight",
-            "unit_of_measurement": "kg"
-        } | mqtt_device_data(device, 'pet_weight')), retain=True)
+        ok = all([
+            self.__publish(client, f"homeassistant/sensor/{device.device_id}/poop_count/config", json.dumps({
+                "name": "Poop count",
+                "icon": "mdi:emoticon-poop",
+                "state_class": "total"
+            } | mqtt_device_data(device, 'poop_count')), retain=True),
+            self.__publish(client, f"homeassistant/sensor/{device.device_id}/event_type/config", json.dumps({
+                "name": "Status",
+                "icon": "mdi:check-circle-outline"
+            } | mqtt_device_data(device, 'event_type')), retain=True),
+            self.__publish(client, f"homeassistant/sensor/{device.device_id}/clean_type/config", json.dumps({
+                "name": "Last cleaning",
+                "icon": "mdi:broom"
+            } | mqtt_device_data(device, 'clean_type')), retain=True),
+            self.__publish(client, f"homeassistant/sensor/{device.device_id}/pet_weight/config", json.dumps({
+                "name": "Pet weight",
+                "icon": "mdi:cat",
+                "state_class": "measurement",
+                "device_class": "weight",
+                "unit_of_measurement": "kg"
+            } | mqtt_device_data(device, 'pet_weight')), retain=True),
+        ])
+        if ok:
+            self.__published_discovery[device.device_id] = sig
 
     def __publish_sensors_data(self, client, device: DeviceData):
         logging.debug("Publish sensors to MQTT")
@@ -125,20 +134,24 @@ class HomeAssistant:
                 self.__connected = False
             return
 
-        logging.info("Connected to MQTT server")
-        with self.__lock:
-            self.__connected = True
-            self.__published_discovery.clear()
-            cached = list(self.__last_devices.values())
+        with self.__publish_lock:
+            with self.__lock:
+                if self.__stopping or client is not self.__mqttc:
+                    return
+                self.__connected = True
+                self.__published_discovery.clear()
+                cached = list(self.__last_devices.values())
 
-        self.__publish(client, TOPIC_AVAILABLE, MESSAGE_ONLINE, retain=True)
-        for device in cached:
-            self.__publish_sensors_config(client, device, force=True)
-            self.__publish_sensors_data(client, device)
+            logging.info("Connected to MQTT server")
+            self.__publish(client, TOPIC_AVAILABLE, MESSAGE_ONLINE, retain=True)
+            for device in cached:
+                self.__publish_sensors_config(client, device, force=True)
+                self.__publish_sensors_data(client, device)
 
     def __on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
         with self.__lock:
-            self.__connected = False
+            if client is self.__mqttc:
+                self.__connected = False
         logging.debug("Disconnected from MQTT with reason code %s", reason_code)
 
     def __start_mqtt(self):
@@ -158,32 +171,41 @@ class HomeAssistant:
         client.on_disconnect = self.__on_disconnect
 
         logging.debug("Connecting to broker %s:%s asynchronously", BROKER_HOST, BROKER_PORT)
+        self.__stopping = False
+        self.__mqttc = client
         client.connect_async(BROKER_HOST, port=BROKER_PORT, keepalive=30)
         client.loop_start()
-        self.__mqttc = client
 
     def start(self):
         if BROKER_HOST is None:
             return
         with self.__lock:
-            if self.__mqttc is None:
+            if self.__mqttc is None and not self.__stopping:
                 self.__start_mqtt()
 
     def stop(self):
-        with self.__lock:
-            client = self.__mqttc
-            connected = self.__connected
-            self.__mqttc = None
-            self.__connected = False
-            self.__published_discovery.clear()
+        offline_info = None
+        with self.__publish_lock:
+            with self.__lock:
+                self.__stopping = True
+                client = self.__mqttc
+                connected = self.__connected
+                self.__mqttc = None
+                self.__connected = False
+                self.__published_discovery.clear()
 
-        if client is not None:
-            if connected:
+            if client is not None and connected:
                 try:
-                    info = client.publish(TOPIC_AVAILABLE, MESSAGE_OFFLINE, retain=True)
-                    info.wait_for_publish(timeout=2.0)
+                    offline_info = client.publish(TOPIC_AVAILABLE, MESSAGE_OFFLINE, retain=True)
                 except Exception as exc:
                     logging.debug("Failed to publish offline availability on shutdown: %s", exc)
+
+        if client is not None:
+            if offline_info is not None:
+                try:
+                    offline_info.wait_for_publish(timeout=2.0)
+                except Exception as exc:
+                    logging.debug("Timed out waiting for offline publish on shutdown: %s", exc)
             try:
                 client.disconnect()
             except Exception as exc:
@@ -191,13 +213,23 @@ class HomeAssistant:
             client.loop_stop()
 
     def process_device_data(self, device: DeviceData):
-        with self.__lock:
-            self.__last_devices[device.device_id] = device
-            client = self.__mqttc
-            connected = self.__connected
-
-        if client is None or not connected:
+        if not isinstance(device.device_id, str) or not _VALID_DEVICE_ID.fullmatch(device.device_id):
+            logging.warning("Ignoring telemetry with invalid device_id: %r", device.device_id)
             return
 
-        self.__publish_sensors_config(client, device)
-        self.__publish_sensors_data(client, device)
+        with self.__publish_lock:
+            with self.__lock:
+                prev = self.__last_devices.get(device.device_id)
+                prev_ver = getattr(prev, "version", 0)
+                cur_ver = getattr(device, "version", 0)
+                if prev is not None and cur_ver and cur_ver <= prev_ver:
+                    return
+                self.__last_devices[device.device_id] = device
+                client = self.__mqttc
+                connected = self.__connected and not self.__stopping
+
+            if client is None or not connected:
+                return
+
+            self.__publish_sensors_config(client, device)
+            self.__publish_sensors_data(client, device)

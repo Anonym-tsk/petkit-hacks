@@ -26,6 +26,7 @@ class DeviceSnapshot:
     pet_weight: float
     used_times: int
     error: Optional[str]
+    version: int = 0
 
 
 class PetkitDevice:
@@ -37,7 +38,8 @@ class PetkitDevice:
         self.__clean_type = 0
         self.__pet_weight: float = 0
         self.__used_times = 0
-        self.__error: Optional[str] = None
+        self.__errors: list[str] = []
+        self.__version = 0
         # {"litter":{"weight":9555,"usedTimes":1,"percent":0,"sandType":0},"k3Id":0,"device":{"sw":1,"pet_in_time":0,"k3LightSwitch":0},"err":{"DC":0,"mcu":0,"scale":0,"falldown":0,"moto_M":0,"moto_D":0,"hallT":0,"hallB":0,"hallH":0,"hallD":0,"hallS":0,"hallO":0,"hallC":0,"PROX":0,"rtc":0,"atmz":0,"full":0,"scaleD":0,"OLED":0},"sensor":{"weight":9585,"stdby_hall":0,"dump_hall":1,"smooth_hall":1,"open_hall":1,"close_hall":0,"top_hall":0,"box_hall":0,"prox_L":0,"prox_R":42},"boxState":1,"other":"heap:75644,runt:65233,res:6,ow:7134078,cw:7132092,zw:7764741,Ls:66,Hs:66,cur:188_657_0,DC:12390,pet:1,PX:200-42,PXS:2147483647-1,ws:0,wcnt:2,md:510,k3c:0,IOT:3_-2319,dtp:12"}
         self.__state: dict[str, Any] = {}
         # зависит от типа события, например такое
@@ -46,9 +48,11 @@ class PetkitDevice:
 
     def set_type(self, event_type: str):
         self.__type = event_type
+        self.__version += 1
 
     def set_firmware(self, firmware: str):
         self.__firmware = firmware
+        self.__version += 1
 
     def set_state(self, state: object):
         if not isinstance(state, dict):
@@ -64,8 +68,9 @@ class PetkitDevice:
 
         err_map = state.get('err')
         if isinstance(err_map, dict):
-            active_errors = [k for k, v in err_map.items() if type(v) is int and v != 0]
-            self.__error = ', '.join(active_errors) if active_errors else None
+            self.__errors = [k for k, v in err_map.items() if type(v) is int and v != 0]
+
+        self.__version += 1
 
     def set_event(self, event_type: int, event_data: object):
         # eventType=9 - изменение веса
@@ -79,16 +84,27 @@ class PetkitDevice:
 
         new_clean_type = self.__clean_type
         new_pet_weight = self.__pet_weight
-        new_error = self.__error
+        new_errors = list(self.__errors)
 
         if event_type == 1:
             err = event_data.get('err')
-            new_error = str(err) if err not in (None, '') else new_error
+            if err not in (None, ''):
+                err_name = str(err)
+                if err_name not in new_errors:
+                    new_errors.append(err_name)
         elif event_type == 2:
-            new_error = None
+            err = event_data.get('err')
+            if err not in (None, ''):
+                err_name = str(err)
+                new_errors = [e for e in new_errors if e != err_name]
+            else:
+                new_errors = []
         elif 'err' in event_data:
             err = event_data.get('err')
-            new_error = str(err) if err not in (None, '') else None
+            if err not in (None, ''):
+                new_errors = [str(err)]
+            else:
+                new_errors = []
 
         if event_type == 3:
             reason = _parse_int(event_data.get('reason'))
@@ -105,9 +121,10 @@ class PetkitDevice:
 
         self.__event_type = event_type
         self.__event_data = event_data
-        self.__error = new_error
+        self.__errors = new_errors
         self.__clean_type = new_clean_type
         self.__pet_weight = new_pet_weight
+        self.__version += 1
 
     def snapshot(self) -> DeviceSnapshot:
         return DeviceSnapshot(
@@ -118,7 +135,8 @@ class PetkitDevice:
             clean_type=self.__clean_type,
             pet_weight=self.__pet_weight,
             used_times=self.__used_times,
-            error=self.__error,
+            error=self.error,
+            version=self.__version,
         )
 
     @property
@@ -151,7 +169,7 @@ class PetkitDevice:
 
     @property
     def error(self):
-        return self.__error
+        return ', '.join(self.__errors) if self.__errors else None
 
 
 class PetkitDeviceManager:

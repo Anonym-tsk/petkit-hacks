@@ -77,10 +77,12 @@ def _connection_header_tokens(headers) -> set[str]:
 
 def _filter_request_headers(raw_headers) -> dict[str, str]:
     header_items = list(raw_headers.items())
-    drop = HOP_BY_HOP_HEADERS | _connection_header_tokens(header_items) | {'content-length'}
+    drop = HOP_BY_HOP_HEADERS | _connection_header_tokens(header_items) | {'content-length', 'accept-encoding'}
     headers = {k: v for k, v in header_items if k.lower() not in drop}
     headers['User-Agent'] = 'PETKIT DEV'
     headers['Host'] = PETKIT_HOST
+    # Restrict upstream compression to codecs requests/urllib3 always decodes cleanly
+    headers['Accept-Encoding'] = 'gzip, deflate'
     return headers
 
 
@@ -299,7 +301,7 @@ if __name__ == '__main__':
     signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         app.run(host='0.0.0.0', port=PROXY_PORT)
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         pass
     finally:
         devices.destroy()
