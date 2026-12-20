@@ -1,29 +1,44 @@
 import os
 import json
 import logging
+import signal
+import sys
 import requests
 import urllib.parse
 from flask import Flask, request, Response
 import urllib3
 
+from config import env_int, env_port
 from petkit_device import PetkitDeviceManager
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-PETKIT_HOST = os.getenv('PETKIT_HOST', 'api.eu-pet.com')
-SERVER_IP = os.getenv('SERVER_IP', '127.0.0.1')
-SERVER_PORT = os.getenv('SERVER_PORT', '80')
-TARGET_SN = os.getenv('TARGET_SN', None)
+PETKIT_HOST = os.getenv('PETKIT_HOST') or 'api.eu-pet.com'
+SERVER_IP = os.getenv('SERVER_IP') or '127.0.0.1'
+SERVER_PORT = env_port('SERVER_PORT', 80)
+TARGET_SN = os.getenv('TARGET_SN') or None
 LOG_LEVEL = getattr(logging, os.getenv('LOG_LEVEL', 'INFO').upper(), logging.INFO)
 
-CONF_AUTOWORK = os.getenv('CONF_AUTOWORK', 1)
-CONF_UNIT = os.getenv('CONF_UNIT', 0)
-CONF_SAND_TYPE = os.getenv('CONF_SAND_TYPE', 1)
+CONF_AUTOWORK = env_int('CONF_AUTOWORK', 1)
+CONF_UNIT = env_int('CONF_UNIT', 0)
+CONF_SAND_TYPE = env_int('CONF_SAND_TYPE', 1)
 
 API_IP_URL = f"http://{SERVER_IP}:{SERVER_PORT}/6/"
 TARGET_URL = f"http://{PETKIT_HOST}"
 API_URL = f"{TARGET_URL}/6/"
 PROXY_PORT = 8080
+
+HOP_BY_HOP_HEADERS = frozenset({
+    'connection',
+    'keep-alive',
+    'proxy-authenticate',
+    'proxy-authorization',
+    'te',
+    'trailer',
+    'trailers',
+    'transfer-encoding',
+    'upgrade',
+})
 
 # http_client.HTTPConnection.debuglevel = 1 if LOG_LEVEL <= logging.DEBUG else 0
 logging.basicConfig(level=LOG_LEVEL)
@@ -45,8 +60,101 @@ def parse_url_string(string: str):
     try:
         parsed = urllib.parse.parse_qs(string)
         return {k: v[0] for k, v in parsed.items()}
-    except:
+    except Exception:
         return {}
+
+
+def _connection_header_tokens(headers) -> set[str]:
+    tokens = set()
+    for key, value in headers:
+        if key.lower() == 'connection':
+            for token in value.split(','):
+                stripped = token.strip().lower()
+                if stripped:
+                    tokens.add(stripped)
+    return tokens
+
+
+def _filter_request_headers(raw_headers) -> dict[str, str]:
+    header_items = list(raw_headers.items())
+    drop = HOP_BY_HOP_HEADERS | _connection_header_tokens(header_items) | {'content-length', 'accept-encoding'}
+    headers = {k: v for k, v in header_items if k.lower() not in drop}
+    headers['User-Agent'] = 'PETKIT DEV'
+    headers['Host'] = PETKIT_HOST
+    # Restrict upstream compression to codecs requests/urllib3 always decodes cleanly
+    headers['Accept-Encoding'] = 'gzip, deflate'
+    return headers
+
+
+def _filter_response_headers(upstream_response, body_modified: bool = False) -> list[tuple[str, str]]:
+    if getattr(upstream_response, 'raw', None) is not None and getattr(upstream_response.raw, 'headers', None) is not None and hasattr(upstream_response.raw.headers, 'items'):
+        raw_items = list(upstream_response.raw.headers.items())
+    else:
+        raw_items = list(upstream_response.headers.items())
+
+    drop = HOP_BY_HOP_HEADERS | _connection_header_tokens(raw_items) | {'content-encoding', 'content-length'}
+    if body_modified:
+        drop |= {'content-md5', 'etag'}
+    return [(k, v) for k, v in raw_items if k.lower() not in drop]
+
+
+def _build_upstream_url(fullpath: str, query_string: bytes) -> str:
+    url = f"{TARGET_URL}{fullpath}"
+    if query_string:
+        url = f"{url}?{query_string.decode('latin-1')}"
+    return url
+
+
+def _safe_json_loads(raw: object):
+    if not isinstance(raw, str):
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def _record_telemetry(fullpath: str, headers: dict[str, str], form_data: dict[str, str]):
+    device_id = None
+    x_device_header = headers.get('X-Device')
+    if x_device_header:
+        # id=400179435&nonce=9oli6a197nCL&timestamp=1749702597&type=T4&sign=5efdfe2721ddac521fbf202e0f49b3f8
+        x_device = parse_url_string(x_device_header)
+        if 'id' in x_device:
+            device_id = x_device['id']
+            if 'type' in x_device:
+                devices.set_type(device_id, x_device['type'])
+
+    if fullpath in signup_paths:
+        # hardware=1&firmware=1.625&mac=...&id=400179435&sn=...
+        if 'id' in form_data:
+            device_id = form_data['id']
+            if 'firmware' in form_data:
+                devices.set_firmware(device_id, form_data['firmware'])
+
+    elif fullpath in event_report_paths:
+        if device_id is None:
+            return
+        event_type_raw = form_data.get('eventType')
+        if event_type_raw is None:
+            return
+        try:
+            event_type = int(event_type_raw)
+        except ValueError:
+            return
+        content = _safe_json_loads(form_data.get('content')) if 'content' in form_data else None
+        state = _safe_json_loads(form_data.get('state')) if 'state' in form_data else None
+        if isinstance(content, dict):
+            devices.set_event(device_id, event_type, content, state if isinstance(state, dict) else None)
+        elif isinstance(state, dict):
+            devices.set_state(device_id, state)
+
+    elif fullpath in state_report_paths:
+        if device_id is None or 'state' not in form_data:
+            return
+        state = _safe_json_loads(form_data.get('state'))
+        if isinstance(state, dict):
+            devices.set_state(device_id, state)
 
 
 def skip_logging(path):
@@ -63,13 +171,13 @@ def log_request():
     if skip_logging(request.path):
         return
 
-    logging.info(f">>> Request: {request.method} {request.url}")
-    for k, v in request.headers.items():
-        logging.debug(f">>> Header: {k}: {v}")
-
-    data = getattr(request, '_request_body', b'')
-    if data:
-        logging.debug(f">>> Body: {data.decode('utf-8')}")
+    logging.info(">>> Request: %s %s", request.method, request.url)
+    if logging.getLogger().isEnabledFor(logging.DEBUG):
+        for k, v in request.headers.items():
+            logging.debug(">>> Header: %s: %s", k, v)
+        data = getattr(request, '_request_body', b'')
+        if data:
+            logging.debug(">>> Body: %s", data.decode('utf-8', errors='replace'))
 
 
 @app.after_request
@@ -77,18 +185,22 @@ def log_response(response):
     if skip_logging(request.path):
         return response
 
-    logging.info(f"<<< Response: {response.status}")
-    for k, v in response.headers.items():
-        logging.debug(f"<<< Header: {k}: {v}")
-    if response.data:
-        logging.debug(f"<<< Body: {response.data.decode('utf-8')}")
+    logging.info("<<< Response: %s", response.status)
+    if logging.getLogger().isEnabledFor(logging.DEBUG):
+        for k, v in response.headers.items():
+            logging.debug("<<< Header: %s: %s", k, v)
+        if response.data:
+            logging.debug("<<< Body: %s", response.data.decode('utf-8', errors='replace'))
     return response
 
 
 def modify_device_info(resp_json):
-    if 'result' in resp_json and isinstance(resp_json['result'], dict):
-        result = resp_json['result']
-        settings = result.get('settings', {})
+    if not isinstance(resp_json, dict):
+        return resp_json
+
+    result = resp_json.get('result')
+    if isinstance(result, dict):
+        settings = result.get('settings')
 
         if ((TARGET_SN is None or TARGET_SN == result.get('sn'))
                 and isinstance(settings, dict)):
@@ -106,7 +218,7 @@ def modify_device_info(resp_json):
 
 
 def modify_serverinfo():
-    logging.info(f"Modifying ipServers and apiServers")
+    logging.info("Modifying ipServers and apiServers")
     return {
         'result': {
             'ipServers': [API_IP_URL],
@@ -121,44 +233,15 @@ def modify_serverinfo():
 @app.route('/<path:path>', methods=['GET', 'POST', 'PUT', 'DELETE', 'PATCH'])
 def proxy(path):
     fullpath = f"/{path}"
-    url = urllib.parse.urljoin(TARGET_URL, fullpath)
+    url = _build_upstream_url(fullpath, request.query_string)
     try:
-        headers = {key: value for key, value in request.headers}
-        headers['User-Agent'] = 'PETKIT DEV'
-        headers['Host'] = PETKIT_HOST
+        headers = _filter_request_headers(request.headers)
 
-        device_id = None
-        if 'X-Device' in headers:
-            # id=400179435&nonce=9oli6a197nCL&timestamp=1749702597&type=T4&sign=5efdfe2721ddac521fbf202e0f49b3f8
-            x_device = parse_url_string(headers['X-Device'])
-            if 'id' in x_device:
-                device_id = x_device['id']
-                if 'type' in x_device:
-                    devices.set_type(device_id, x_device['type'])
-
-        if fullpath in signup_paths:
-            # hardware=1&firmware=1.625&mac=9454c5e14bd4&timezone=3.0&locale=Europe/Moscow&id=400179435&sn=20241123T30997&bt_mac=9454c5e14bd6&ap_mac=9454c5e14bd5&chipid=14765012
-            parsed = request.form.to_dict()
-            if 'id' in parsed:
-                device_id = parsed['id']
-                if 'firmware' in parsed:
-                    devices.set_firmware(device_id, parsed['firmware'])
-
-        elif fullpath in event_report_paths:
-            parsed = request.form.to_dict()
-            if 'eventType' in parsed:
-                event_type = int(parsed['eventType'])
-                content = json.loads(parsed['content'])
-                state = json.loads(parsed['state']) if 'state' in parsed else None
-                if device_id is not None:
-                    devices.set_event(device_id, event_type, content, state)
-
-        elif fullpath in state_report_paths:
-            parsed = request.form.to_dict()
-            if 'state' in parsed:
-                state = json.loads(parsed['state'])
-                if device_id is not None:
-                    devices.set_state(device_id, state)
+        try:
+            form_data = request.form.to_dict() if fullpath in (signup_paths | event_report_paths | state_report_paths) else {}
+            _record_telemetry(fullpath, headers, form_data)
+        except Exception as telemetry_err:
+            logging.warning("Telemetry processing error on %s: %s", fullpath, telemetry_err)
 
         response = requests.request(
             method=request.method,
@@ -172,26 +255,53 @@ def proxy(path):
         )
 
         content_type = response.headers.get('Content-Type', '')
-        if 'application/json' in content_type:
-            json_body = response.json()
-            if fullpath in serverinfo_paths:
-                json_body = modify_serverinfo()
-            elif fullpath in device_info_paths:
-                json_body = modify_device_info(json_body)
+        should_modify = (
+            'application/json' in content_type.lower()
+            and 200 <= response.status_code < 300
+            and (fullpath in serverinfo_paths or fullpath in device_info_paths)
+        )
+        if should_modify:
+            try:
+                json_body = response.json()
+            except ValueError:
+                json_body = None
+            else:
+                if fullpath in serverinfo_paths:
+                    json_body = modify_serverinfo()
+                elif fullpath in device_info_paths:
+                    json_body = modify_device_info(json_body)
 
-            response_body = json.dumps(json_body)
-            return Response(response_body, status=response.status_code, content_type='application/json')
+                resp_headers = [
+                    (k, v) for k, v in _filter_response_headers(response, body_modified=True)
+                    if k.lower() != 'content-type'
+                ]
+                return Response(
+                    json.dumps(json_body),
+                    status=response.status_code,
+                    headers=resp_headers,
+                    content_type='application/json'
+                )
 
-        return Response(response.content, status=response.status_code, headers=dict(response.headers))
+        return Response(
+            response.content,
+            status=response.status_code,
+            headers=_filter_response_headers(response, body_modified=False)
+        )
 
     except Exception as e:
         logging.error(f"Proxy error: {e}")
         return Response(f"Proxy error: {str(e)}", status=502)
 
 
+def _handle_sigterm(_signum, _frame):
+    sys.exit(0)
+
+
 if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         app.run(host='0.0.0.0', port=PROXY_PORT)
     except KeyboardInterrupt:
-        devices.destroy()
         pass
+    finally:
+        devices.destroy()
